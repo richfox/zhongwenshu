@@ -304,7 +304,8 @@ def generateDefaultLogisticsConfig():
 
     content = '''<?xml version="1.0" encoding="UTF-8"?>
 <!-- 以8月第二批为例 -->
-<!-- 物流公司代码code请查www.kuaidi100.com -->
+<!-- 国内段和德国段的物流公司代码请查 www.kuaidi100.com -->
+<!-- 国际段运输方式代码请查Globconfig.json.transport,如果为空默认为铁路 -->
 <config>
     <!-- 国际段 -->
     <inter>
