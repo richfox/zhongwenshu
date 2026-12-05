@@ -21,7 +21,7 @@ from PIL import Image
 def generate_sn(title):
     value = pinyin.get_initial(title or '').upper()
     value = re.sub(r'[^A-Z0-9_]+', '', value)
-    return (value[:2] if len(value) > 2 else value) + str(int(time.time()))
+    return (value[:2] if len(value) > 2 else value) + str(time.time_ns() // 1_000_000)
 
 
 def load_product_ids(config_file):
@@ -35,9 +35,18 @@ def load_product_ids(config_file):
 
 
 def read_page(path):
-    """Let libxml honor the saved document's GBK/UTF-8 charset declaration."""
-    parser = lxml_html.HTMLParser(encoding=None, recover=True)
-    return lxml_html.fromstring(Path(path).read_bytes(), parser=parser)
+    """Read both UTF-8 browser copies and original GBK product pages."""
+    data = Path(path).read_bytes()
+    try:
+        data.decode('utf-8')
+        encoding = 'utf-8'
+    except UnicodeDecodeError:
+        # Some pages declare GBK after the title, too late for libxml to read it.
+        gb_meta = re.search(br"""<meta\b[^>]*\bcharset\s*=\s*["']?(?:gbk|gb2312|gb18030)\b""",
+                            data[:8192], re.I)
+        encoding = 'gb18030' if gb_meta else None
+    parser = lxml_html.HTMLParser(encoding=encoding, recover=True)
+    return lxml_html.fromstring(data, parser=parser)
 
 
 def node_text(node):
@@ -168,9 +177,12 @@ def image_urls_blank():
 def find_local_image(page_path, image_src):
     """Resolve saved asset paths, including four-character browser suffixes."""
     page_path = Path(page_path)
-    reference = Path(unquote(urlsplit(image_src.replace('\\', '/')).path))
+    url = urlsplit(image_src.replace('\\', '/'))
+    reference = Path(unquote(url.path))
     asset_dir = page_path.with_name(page_path.stem + '_files')
-    candidates = [page_path.parent / reference, asset_dir / reference.name]
+    candidates = [asset_dir / reference.name]
+    if not url.netloc:
+        candidates.insert(0, page_path.parent / reference)
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -188,8 +200,9 @@ def find_local_image(page_path, image_src):
                 matches.add(candidate.resolve())
     if len(matches) == 1:
         return matches.pop()
-    raise FileNotFoundError('Local image is missing or ambiguous: %s (%s)' %
-                            (image_src, page_path))
+    if matches:
+        raise ValueError('Ambiguous local image: %s (%s)' % (image_src, page_path))
+    raise FileNotFoundError('Local image is missing: %s (%s)' % (image_src, page_path))
 
 
 def upload_description_images(tree, page_path, fconn):
@@ -198,11 +211,19 @@ def upload_description_images(tree, page_path, fconn):
     images = [image for section in get_description_nodes(tree)
               for image in section.xpath('.//img')]
     for node in images:
-        image_src = ((node.get('data-original') or '').strip()
-                     or (node.get('src') or '').strip())
-        if not image_src:
-            continue
-        pending.append((node, find_local_image(page_path, image_src)))
+        sources = [(node.get(attr) or '').strip() for attr in ('data-original', 'src')]
+        for image_src in dict.fromkeys(sources):
+            if not image_src:
+                continue
+            try:
+                image_path = find_local_image(page_path, image_src)
+            except (OSError, ValueError) as error:
+                print('Could not locate description image in %s: %s' % (page_path, error))
+                continue
+            pending.append((node, image_path))
+            break
+        else:
+            node.drop_tree()
     if not pending:
         return
 
@@ -222,14 +243,32 @@ def upload_description_images(tree, page_path, fconn):
     uploaded = {}
     for node, image_path in pending:
         if image_path not in uploaded:
-            if server is not None:
-                with image_path.open('rb') as source:
-                    server.storbinary('STOR web_img/' + image_path.name, source)
-            else:
-                shutil.copyfile(str(image_path), str(output_dir / image_path.name))
+            try:
+                if server is not None:
+                    with image_path.open('rb') as source:
+                        server.storbinary('STOR web_img/' + image_path.name, source)
+                else:
+                    shutil.copyfile(str(image_path), str(output_dir / image_path.name))
+            except OSError as error:
+                # The saved source can disappear after lookup. Report destination errors normally.
+                if not error.filename or Path(error.filename) != image_path:
+                    raise
+                print('Skipping unreadable description image: %s' % error)
+                node.drop_tree()
+                continue
             uploaded[image_path] = fconn['path'] + 'web_img/' + quote(image_path.name)
         node.set('src', uploaded[image_path])
         node.set('width', '716')
+        node.attrib.pop('height', None)
+        # Inline dimensions override the display width or distort the aspect ratio.
+        if 'style' in node.attrib:
+            rules = node.get('style').split(';')
+            style = ';'.join(rule for rule in rules
+                             if rule.partition(':')[0].strip().lower() not in ('width', 'height')).strip()
+            if style:
+                node.set('style', style)
+            else:
+                del node.attrib['style']
         if 'data-original' in node.attrib:
             node.set('data-original', uploaded[image_path])
 
@@ -276,8 +315,11 @@ def _store_image(image, sn, fconn):
 
 
 def save_local_picture(page_path, image_src, sn, fconn):
-    image_path = (Path(page_path).parent / image_src.split('?', 1)[0]).resolve()
-    if not image_src or not image_path.is_file():
+    if not image_src:
+        return image_urls_blank()
+    try:
+        image_path = find_local_image(page_path, image_src)
+    except (OSError, ValueError):
         print('Cover image is missing locally: %s' % image_src)
         return image_urls_blank()
     try:
@@ -418,6 +460,10 @@ def run(product_config='dangdangConfig.xml', server_config='myServerConfig.sxml'
                 continue
             try:
                 tree = read_page(page_path)
+                if tree.xpath('//meta[@name="aliyun_waf_aa"]') and tree.xpath('//textarea[@id="renderData"]'):
+                    print('Skipping %s: saved a security verification page. '
+                          'Save the page again after the product details are visible.' % page_path)
+                    continue
                 book = parse_book(tree, product_id)
                 if not book['title']:
                     print('Could not find product title in %s' % page_path)
